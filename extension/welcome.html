@@ -26,6 +26,8 @@
   .note.bad { background: #fee2e2; color: #991b1b; }
   .foot { color: var(--muted); font-size: 13px; margin-top: 24px; }
   code { background: var(--line); border-radius: 4px; padding: 0 5px; }
+  pre { background: var(--line); border-radius: 8px; padding: 10px 12px; overflow-x: auto; font-size: 13px; }
+  pre code { background: none; padding: 0; }
 </style>
 </head>
 <body>
@@ -33,9 +35,10 @@
   <h1>Welcome to Media Catcher</h1>
   <p class="sub">The extension needs a small helper app on your computer to do the downloading. You install it once.</p>
 
-  <div id="nonwin" class="note bad" hidden>The helper app only supports Windows for now.</div>
+  <div id="nonwin" class="note bad" hidden>The helper app supports Windows and Linux for now.</div>
   <div id="devwarn" class="note warn" hidden>The download link is not set yet. Edit <code>installerUrl</code> in <code>config.js</code>.</div>
 
+  <div id="winsteps">
   <section class="step">
     <div class="num">1</div>
     <div>
@@ -62,6 +65,39 @@
       <p>The status below switches automatically once the app is running. The icon may be hidden under the <b>^</b> arrow.</p>
     </div>
   </section>
+  </div>
+
+  <div id="linuxsteps" hidden>
+  <section class="step">
+    <div class="num">1</div>
+    <div>
+      <h2>Download the helper app</h2>
+      <button id="download-linux" class="big">Download for Linux</button>
+      <p id="dlnote-linux" hidden>The download has started. You will find the file in your browser&rsquo;s downloads.</p>
+    </div>
+  </section>
+
+  <section class="step">
+    <div class="num">2</div>
+    <div>
+      <h2>Install it (no root needed)</h2>
+      <p>Open a terminal in the folder where the file was saved and run:</p>
+<pre><code>tar xzf media-catcher-linux.tar.gz
+cd media-catcher-linux-*/
+./linux/install.sh</code></pre>
+      <p>It installs for your user only and prints the few optional packages your system may still need (ffmpeg, tray support).</p>
+    </div>
+  </section>
+
+  <section class="step">
+    <div class="num">3</div>
+    <div>
+      <h2>Start it</h2>
+      <p>Run <code>media-catcher</code> or open <b>Media Catcher</b> from your application menu. It also starts when you log in. The status below switches automatically once the app is running.</p>
+      <p>No tray icon on GNOME? Install the <b>AppIndicator</b> extension, or change settings from the terminal: <code>media-catcher --show-config</code>.</p>
+    </div>
+  </section>
+  </div>
 
   <div id="live" class="live wait"><span id="liveText">Waiting for the app...</span></div>
 
@@ -74,7 +110,7 @@
     </div>
   </section>
 
-  <p class="foot">Everything is downloaded on your own computer. If nothing shows up after installing, start <b>Media Catcher</b> from the Start menu.</p>
+  <p class="foot">Everything is downloaded on your own computer. If nothing shows up after installing, start <b>Media Catcher</b> from the Start menu (Windows) or the application menu (Linux).</p>
 </main>
 <script src="config.js"></script>
 <script src="welcome.js"></script>

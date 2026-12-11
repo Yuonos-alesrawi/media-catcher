@@ -22,7 +22,7 @@ Older installers are moved to `dist\old`.
 ## What the script does
 1. Downloads the embeddable Python and installs the packages from `local_app\requirements.txt` into it.
 2. Downloads ffmpeg and deno into `bin\`.
-3. Copies `server.py`, `app.py` and the `extension` folder.
+3. Copies `server.py`, `sitefilter.py`, `app.py` and the `extension` folder.
 4. Runs a smoke test (imports, ffmpeg, deno), then compiles `setup.iss`.
 If Inno Setup is not found automatically: `installer\build.bat -InnoPath "C:\path\to\ISCC.exe"`,
 or open `installer\setup.iss` in Inno Setup and press Ctrl+F9.

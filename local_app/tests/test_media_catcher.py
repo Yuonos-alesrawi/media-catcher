@@ -1,4 +1,4 @@
-"""Tests for the local app: site filter, resume and the download flow.
+"""Tests for the local app: settings, site filter, resume and the download flow.
 
 Run from the local_app folder:
     python -m unittest discover -s tests -v        (or:  pytest tests)
@@ -33,11 +33,13 @@ class FakeYDL:
     """Replaces yt_dlp.YoutubeDL. Tests set `behavior` to decide what a download does."""
     behavior = None  # fn(ydl, info) -> dict returned by process_ie_result
     last_opts = None
+    all_opts = []  # options of every yt-dlp pass of the current test
     page = None  # webpage_url reported by extract_info
 
     def __init__(self, opts):
         self.opts = opts
         FakeYDL.last_opts = opts
+        FakeYDL.all_opts.append(opts)
 
     def __enter__(self):
         return self
@@ -104,6 +106,57 @@ server.tasks = queue.Queue()
 HTTPException = sys.modules["fastapi"].HTTPException
 
 
+# ------------------------------------------------------------------ settings
+class SettingsTests(unittest.TestCase):
+    def setUp(self):
+        self._backup = server.get_settings()
+        self._dir = server.DOWNLOAD_DIR
+
+    def tearDown(self):
+        server.set_settings(**{k: self._backup[k] for k in ("download_dir", "default_quality", "notify")})
+        server.DOWNLOAD_DIR = self._dir
+
+    def test_defaults_when_there_is_no_file(self):
+        server.SETTINGS_FILE.unlink(missing_ok=True)
+        s = server._read_settings()
+        self.assertEqual(s["default_quality"], "best")
+        self.assertTrue(s["notify"])
+
+    def test_set_and_persist(self):
+        server.set_settings(default_quality="720", notify=False)
+        saved = server._read_settings()
+        self.assertEqual(saved["default_quality"], "720")
+        self.assertFalse(saved["notify"])
+
+    def test_bad_quality_is_rejected_and_nothing_changes(self):
+        before = server.get_settings()
+        with self.assertRaises(ValueError):
+            server.set_settings(default_quality="4k-ultra")
+        self.assertEqual(server.get_settings()["default_quality"], before["default_quality"])
+
+    def test_download_folder_must_be_a_full_path(self):
+        with self.assertRaises(ValueError):
+            server.set_settings(download_dir="relative/folder")
+
+    def test_corrupt_values_in_the_file_fall_back(self):
+        server.SETTINGS_FILE.write_text('{"default_quality": "banana", "notify": "yes"}', encoding="utf-8")
+        s = server._read_settings()
+        self.assertEqual(s["default_quality"], "best")
+        self.assertTrue(s["notify"])
+
+    def test_settings_file_from_a_version_with_subtitles_still_loads(self):
+        """Users who ran the version that had subtitles have these keys in settings.json: they must be ignored."""
+        server.SETTINGS_FILE.write_text(
+            '{"default_quality": "720", "notify": false, "subtitles": true, "subtitle_lang": "ar", "subtitle_embed": true}',
+            encoding="utf-8")
+        s = server._read_settings()
+        self.assertEqual((s["default_quality"], s["notify"]), ("720", False))
+        self.assertEqual(set(s), {"download_dir", "default_quality", "notify"})
+
+    def test_settings_endpoint(self):
+        self.assertIn("default_quality", server.read_settings())
+
+
 # ------------------------------------------------------------------ site filter
 class SiteFilterTests(unittest.TestCase):
     def blocked(self, url, **kw):
@@ -150,9 +203,8 @@ class SiteFilterTests(unittest.TestCase):
 
 
 # ------------------------------------------------------------------ the download flow
-def make_req(url="https://good.example.com/v/clip.mp4?sig=A", title="Clip", quality="best", sub="", tab=""):
-    return server.DownloadReq(url=url, headers={}, title=title, page_url="", tab_url=tab, quality=quality,
-                              subtitle_lang=sub)
+def make_req(url="https://good.example.com/v/clip.mp4?sig=A", title="Clip", quality="best", tab=""):
+    return server.DownloadReq(url=url, headers={}, title=title, page_url="", tab_url=tab, quality=quality)
 
 
 def run_next_job(req):
@@ -164,20 +216,12 @@ def run_next_job(req):
     return server.jobs[job_id]
 
 
-def ok_download(with_subs=("ar",)):
-    """A fake download that writes the video (and subtitle files) like yt-dlp would."""
+def ok_download():
+    """A fake download that writes the video file like yt-dlp would."""
     def behavior(ydl, info):
-        wd = Path(ydl.opts["paths"]["home"])
-        out = wd / "Clip.mp4"
+        out = Path(ydl.opts["paths"]["home"]) / "Clip.mp4"
         out.write_bytes(b"video")
-        subs = {}
-        if ydl.opts.get("writesubtitles"):
-            for lang in with_subs:
-                f = wd / f"Clip.{lang}.srt"
-                f.write_text("1\n00:00:01,000 --> 00:00:02,000\nhi\n", encoding="utf-8")
-                subs[lang] = {"filepath": str(f)}
-        return {"requested_downloads": [{"filepath": str(out), "height": 720, "acodec": "aac"}],
-                "requested_subtitles": subs or None}
+        return {"requested_downloads": [{"filepath": str(out), "height": 720, "acodec": "aac"}]}
     return behavior
 
 
@@ -187,9 +231,10 @@ class ServerTestCase(unittest.TestCase):
         server.jobs.clear()
         FakeYDL.page = None
         FakeYDL.last_opts = None
+        FakeYDL.all_opts = []
         self.dl = Path(tempfile.mkdtemp(prefix="mc-dl-"))
         self._old_dir = server.DOWNLOAD_DIR
-        server.DOWNLOAD_DIR = self.dl
+        server.DOWNLOAD_DIR = self.dl  # every test downloads into its own temporary folder
 
     def tearDown(self):
         server.DOWNLOAD_DIR = self._old_dir

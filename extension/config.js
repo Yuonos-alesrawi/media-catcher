@@ -5,6 +5,9 @@ const CONFIG = {
   // MediaCatcher-Setup.exe  (build.bat creates a copy with this name inside dist).
   installerUrl: "https://github.com/Yuonos-alesrawi/media-catcher/releases/latest/download/MediaCatcher-Setup.exe",
 
+  // Same for Linux: a tar.gz without a version in its name (linux/make_tarball.sh creates this copy in dist).
+  linuxInstallerUrl: "https://github.com/Yuonos-alesrawi/media-catcher/releases/latest/download/media-catcher-linux.tar.gz",
+
   // Oldest app version this extension works with. If the user's app is older, they are asked to update it.
   minAppVersion: "0.5.0",
 

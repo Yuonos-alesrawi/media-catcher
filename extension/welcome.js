@@ -4,7 +4,9 @@ const ext = typeof browser !== "undefined" ? browser : chrome;
 const API = CONFIG.api;
 const $ = (id) => document.getElementById(id);
 const isWindows = /Windows/i.test(navigator.userAgent);
-const placeholder = !CONFIG.installerUrl || CONFIG.installerUrl.includes("YOUR_GITHUB_NAME");
+const isLinux = /Linux/i.test(navigator.userAgent) && !/Android/i.test(navigator.userAgent);
+const installerUrl = isLinux ? CONFIG.linuxInstallerUrl : CONFIG.installerUrl;
+const placeholder = !installerUrl || installerUrl.includes("YOUR_GITHUB_NAME");
 
 function cmpVersion(a, b) {
   const pa = String(a || "0").split(".").map(Number), pb = String(b || "0").split(".").map(Number);
@@ -15,13 +17,17 @@ function cmpVersion(a, b) {
   return 0;
 }
 
-$("nonwin").hidden = isWindows;
+$("nonwin").hidden = isWindows || isLinux;
+$("winsteps").hidden = isLinux;
+$("linuxsteps").hidden = !isLinux;
 $("devwarn").hidden = !placeholder;
-$("download").disabled = placeholder;
-$("download").onclick = () => {
-  ext.tabs.create({ url: CONFIG.installerUrl });
-  $("dlnote").hidden = false;
-};
+for (const [button, note] of [["download", "dlnote"], ["download-linux", "dlnote-linux"]]) {
+  $(button).disabled = placeholder;
+  $(button).onclick = () => {
+    ext.tabs.create({ url: installerUrl });
+    $(note).hidden = false;
+  };
+}
 
 async function check() {
   let h = null;

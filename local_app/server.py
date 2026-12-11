@@ -1,21 +1,3 @@
-"""
-Media Catcher - Browser extension and local helper app for downloading media
-Copyright (C) 2026 Yuonos-alesrawi
-
-This program is free software: you can redistribute it and/or modify
-it under the terms of the GNU General Public License as published by
-the Free Software Foundation, either version 3 of the License, or
-(at your option) any later version.
-
-This program is distributed in the hope that it will be useful,
-but WITHOUT ANY WARRANTY; without even the implied warranty of
-MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
-GNU General Public License for more details.
-
-You should have received a copy of the GNU General Public License
-along with this program. If not, see <https://www.gnu.org/licenses/>.
-"""
-
 """Local app: receives the URL + headers from the extension and downloads it with yt-dlp.
 
 For end users it is started through app.py (tray icon) by the installer.
@@ -46,7 +28,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
-APP_VERSION = "0.6.0"  # the extension compares this with minAppVersion in extension/config.js
+APP_VERSION = "0.7.0"  # the extension compares this with minAppVersion in extension/config.js
 
 BASE_DIR = (
     Path(sys.executable).parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent
@@ -69,6 +51,8 @@ def find_ffmpeg_dir() -> Optional[str]:
 
 FFMPEG_DIR = find_ffmpeg_dir()
 HAS_FFMPEG = bool(FFMPEG_DIR or shutil.which("ffmpeg"))
+
+
 # YouTube needs an external JavaScript runtime (Deno is enabled by default in yt-dlp), otherwise it fails with error 403
 HAS_DENO = bool(shutil.which("deno"))
 # Without the crypto library yt-dlp falls back to ffmpeg for encrypted HLS (AES-128), and no progress is reported
@@ -77,7 +61,16 @@ HAS_CRYPTO = any(importlib.util.find_spec(m) for m in ("Cryptodome", "Crypto"))
 QUALITIES = {"best", "2160", "1440", "1080", "720", "480", "360", "240", "audio"}
 
 # ---------------------------------------------------------------- settings (download folder, default quality, notifications)
-DATA_DIR = Path(os.environ.get("LOCALAPPDATA") or Path.home() / ".media-catcher") / "MediaCatcher"
+def default_data_dir() -> Path:
+    """Same rule as in app.py (keep them in step): Windows LOCALAPPDATA, Linux XDG data folder."""
+    if os.environ.get("LOCALAPPDATA"):
+        return Path(os.environ["LOCALAPPDATA"]) / "MediaCatcher"
+    if sys.platform.startswith("linux"):
+        return Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share") / "MediaCatcher"
+    return Path.home() / ".media-catcher" / "MediaCatcher"
+
+
+DATA_DIR = default_data_dir()
 SETTINGS_FILE = DATA_DIR / "settings.json"
 DEFAULT_DOWNLOAD_DIR = Path.home() / "Downloads" / "MediaCatcher"
 _settings_lock = threading.Lock()
@@ -465,6 +458,7 @@ def run_job(job_id: str, req: DownloadReq) -> None:
             {"key": "FFmpegExtractAudio", "preferredcodec": "mp3", "preferredquality": "192"}
         ]
 
+
     try:
         work_dir.mkdir(parents=True, exist_ok=True)
         with yt_dlp.YoutubeDL(opts) as ydl:
@@ -586,7 +580,17 @@ def reveal_in_folder(path: Path) -> None:
     elif sys.platform == "darwin":
         subprocess.Popen(["open", "-R", str(path)])
     else:
-        subprocess.Popen(["xdg-open", str(path.parent)])
+        # Linux: ask the file manager to select the file (Nautilus, Dolphin, Nemo, Thunar... implement this D-Bus call)
+        try:
+            r = subprocess.run(["dbus-send", "--session", "--print-reply", "--dest=org.freedesktop.FileManager1",
+                                "/org/freedesktop/FileManager1", "org.freedesktop.FileManager1.ShowItems",
+                                f"array:string:{path.as_uri()}", "string:"],
+                               capture_output=True, timeout=5)
+            if r.returncode == 0:
+                return
+        except (OSError, subprocess.SubprocessError):
+            pass
+        subprocess.Popen(["xdg-open", str(path.parent)])  # no such file manager: just open the folder
 
 
 @app.post("/jobs/{job_id}/reveal")

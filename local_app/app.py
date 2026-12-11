@@ -1,30 +1,16 @@
-"""
-Media Catcher - Browser extension and local helper app for downloading media
-Copyright (C) 2026 Yuonos-alesrawi
-
-This program is free software: you can redistribute it and/or modify
-it under the terms of the GNU General Public License as published by
-the Free Software Foundation, either version 3 of the License, or
-(at your option) any later version.
-
-This program is distributed in the hope that it will be useful,
-but WITHOUT ANY WARRANTY; without even the implied warranty of
-MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
-GNU General Public License for more details.
-
-You should have received a copy of the GNU General Public License
-along with this program. If not, see <https://www.gnu.org/licenses/>.
-"""
-
 """Media Catcher: local server + tray icon + automatic yt-dlp updates.
 
-    pythonw app.py            normal run (no window, icon in the system tray)
+    pythonw app.py            normal run on Windows (no window, icon in the system tray)
+    python3 app.py            normal run on Linux (installed by linux/install.sh as "media-catcher")
     python  app.py --no-tray  server only, in the console (for testing and development)
+    python  app.py --show-config / --set KEY=VALUE   read or change the settings without the tray menu
 """
 import argparse
 import ctypes
 import json
 import os
+import re
+import shutil
 import socket
 import subprocess
 import sys
@@ -39,9 +25,21 @@ APP_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(APP_DIR))
 
 IS_WIN = os.name == "nt"
+IS_LINUX = sys.platform.startswith("linux")
 HOST, PORT = "127.0.0.1", 8765
 MUTEX_NAME = "MediaCatcherMutex"  # must match AppMutex in setup.iss
-DATA_DIR = Path(os.environ.get("LOCALAPPDATA") or Path.home() / ".media-catcher") / "MediaCatcher"
+
+
+def default_data_dir() -> Path:
+    """Where settings, state and the log live. Same rule as in server.py (keep them in step)."""
+    if os.environ.get("LOCALAPPDATA"):  # Windows
+        return Path(os.environ["LOCALAPPDATA"]) / "MediaCatcher"
+    if IS_LINUX:  # XDG: ~/.local/share/MediaCatcher
+        return Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share") / "MediaCatcher"
+    return Path.home() / ".media-catcher" / "MediaCatcher"
+
+
+DATA_DIR = default_data_dir()
 LOG_FILE = DATA_DIR / "app.log"
 STATE_FILE = DATA_DIR / "state.json"
 
@@ -60,7 +58,9 @@ QUALITY_LABELS = [("best", "Best quality"), ("1080", "Up to 1080p"), ("720", "Up
 def setup_logging() -> None:
     """pythonw runs without a console (stdout and stderr are None), which breaks uvicorn and print, so we redirect them to a file."""
     DATA_DIR.mkdir(parents=True, exist_ok=True)
-    if sys.stdout is None or sys.stderr is None:
+    # pythonw (Windows) has no console at all; on Linux a launcher or autostart entry has no terminal either
+    headless = sys.stdout is None or sys.stderr is None or (not IS_WIN and not sys.stdout.isatty())
+    if headless:
         try:
             if LOG_FILE.exists() and LOG_FILE.stat().st_size > 2_000_000:
                 LOG_FILE.unlink()
@@ -94,25 +94,45 @@ def update_due(state: dict, now: float = None) -> bool:
 
 # ---------------------------------------------------------------- Single instance
 _mutex = None
+_lock_file = None
 
 
 def acquire_single_instance() -> bool:
-    global _mutex
-    if not IS_WIN:
-        return True
-    k = ctypes.windll.kernel32
-    k.CreateMutexW.restype = ctypes.c_void_p
-    _mutex = k.CreateMutexW(None, False, MUTEX_NAME)
-    return k.GetLastError() != 183  # ERROR_ALREADY_EXISTS
+    """Windows: a named mutex. Linux/macOS: an exclusive lock on a file (released by the system if we crash)."""
+    global _mutex, _lock_file
+    if IS_WIN:
+        k = ctypes.windll.kernel32
+        k.CreateMutexW.restype = ctypes.c_void_p
+        _mutex = k.CreateMutexW(None, False, MUTEX_NAME)
+        return k.GetLastError() != 183  # ERROR_ALREADY_EXISTS
+    import fcntl
+    try:
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        f = open(DATA_DIR / "app.lock", "w")
+    except OSError:
+        return True  # cannot even create the lock file: do not block the app (the port check still protects)
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        f.close()
+        return False
+    _lock_file = f
+    return True
 
 
 def release_single_instance() -> None:
-    global _mutex
+    global _mutex, _lock_file
     if IS_WIN and _mutex:
         k = ctypes.windll.kernel32
         k.CloseHandle.argtypes = [ctypes.c_void_p]
         k.CloseHandle(_mutex)
         _mutex = None
+    if _lock_file is not None:
+        try:
+            _lock_file.close()  # closing the file drops the lock
+        except OSError:
+            pass
+        _lock_file = None
 
 
 def port_busy() -> bool:
@@ -131,17 +151,41 @@ def wait_port_free(timeout: float = 15.0) -> bool:
 
 
 # ---------------------------------------------------------------- System helpers
+def dialog_tool() -> Optional[str]:
+    """Linux: the first available dialog program (zenity for GNOME/GTK, kdialog for KDE)."""
+    for tool in ("zenity", "kdialog"):
+        if shutil.which(tool):
+            return tool
+    return None
+
+
 def message_box(text: str, title: str = "Media Catcher") -> None:
     if IS_WIN:
         ctypes.windll.user32.MessageBoxW(None, text, title, 0x10)  # error icon
-    else:
-        print(f"{title}: {text}")
+        return
+    print(f"{title}: {text}")
+    tool = dialog_tool() if IS_LINUX else None
+    cmd = {"zenity": ["zenity", "--error", "--no-markup", "--title", title, "--text", text],
+           "kdialog": ["kdialog", "--title", title, "--error", text]}.get(tool)
+    if cmd:
+        try:
+            subprocess.run(cmd, timeout=600)
+        except (OSError, subprocess.SubprocessError):
+            pass
 
 
 def confirm(text: str, title: str = "Media Catcher") -> bool:
     if IS_WIN:
         return ctypes.windll.user32.MessageBoxW(None, text, title, 0x24) == 6  # Yes/No buttons, 6 = Yes
-    return True
+    tool = dialog_tool() if IS_LINUX else None
+    cmd = {"zenity": ["zenity", "--question", "--no-markup", "--title", title, "--text", text],
+           "kdialog": ["kdialog", "--title", title, "--yesno", text]}.get(tool)
+    if not cmd:
+        return True  # nothing to ask with: behave as before
+    try:
+        return subprocess.run(cmd, timeout=600).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return True
 
 
 def open_path(p) -> None:
@@ -163,7 +207,39 @@ def launch_command() -> str:
     return f'"{pyw if pyw.exists() else exe}" "{APP_DIR / "app.py"}"'
 
 
+# --- Linux autostart: an XDG autostart entry (~/.config/autostart/media-catcher.desktop)
+def desktop_exec(args) -> str:
+    """Quotes a command line for the Exec= line of a .desktop file (Desktop Entry specification)."""
+    out = []
+    for a in args:
+        a = a.replace("%", "%%")
+        if a == "" or re.search(r"[\s\"'\\><~|&;$*?#()`]", a):
+            a = '"' + re.sub(r'(["`$])', r"\\\1", a.replace("\\", "\\\\\\\\")) + '"'
+        out.append(a)
+    return " ".join(out)
+
+
+def autostart_file() -> Path:
+    return Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "autostart" / "media-catcher.desktop"
+
+
+def linux_launch_args() -> list:
+    args = [sys.executable, str(APP_DIR / "app.py")]
+    if "--auto-update" in sys.argv:  # the installed build keeps its automatic updates after a login start
+        args.append("--auto-update")
+    return args
+
+
+def desktop_entry(exec_line: str) -> str:
+    return ("[Desktop Entry]\nType=Application\nName=Media Catcher\n"
+            "Comment=Local helper app for the Media Catcher browser extension\n"
+            f"Exec={exec_line}\nIcon=media-catcher\nTerminal=false\nCategories=Network;AudioVideo;\n"
+            "X-GNOME-Autostart-enabled=true\n")
+
+
 def autostart_enabled() -> bool:
+    if IS_LINUX:
+        return autostart_file().exists()
     if not IS_WIN:
         return False
     import winreg
@@ -176,6 +252,14 @@ def autostart_enabled() -> bool:
 
 
 def set_autostart(on: bool) -> None:
+    if IS_LINUX:
+        f = autostart_file()
+        if on:
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_text(desktop_entry(desktop_exec(linux_launch_args())), encoding="utf-8")
+        else:
+            f.unlink(missing_ok=True)
+        return
     import winreg
     with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE) as k:
         if on:
@@ -187,9 +271,27 @@ def set_autostart(on: bool) -> None:
                 pass
 
 
+def folder_picker_available() -> bool:
+    return IS_WIN or (IS_LINUX and dialog_tool() is not None)
+
+
 def choose_folder(initial: str) -> Optional[str]:
-    """Shows the Windows folder picker (through PowerShell, so no extra packages are needed).
-    Returns the chosen folder, or None if the user cancelled."""
+    """Shows a folder picker: PowerShell on Windows (no extra packages), zenity or kdialog on Linux.
+    Returns the chosen folder, or None if the user cancelled or no picker exists."""
+    title = "Choose where Media Catcher saves downloads"
+    if IS_LINUX:
+        tool = dialog_tool()
+        cmd = {"zenity": ["zenity", "--file-selection", "--directory", f"--title={title}",
+                          "--filename=" + initial.rstrip("/") + "/"],
+               "kdialog": ["kdialog", "--title", title, "--getexistingdirectory", initial]}.get(tool)
+        if not cmd:
+            return None
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+        except (OSError, subprocess.SubprocessError) as e:
+            print("folder picker failed:", e)
+            return None
+        return (r.stdout or "").strip() or None if r.returncode == 0 else None
     if not IS_WIN:
         return None
     script = ("[Console]::OutputEncoding = [System.Text.Encoding]::UTF8;"
@@ -279,7 +381,7 @@ def restart_app(srv: "ServerThread") -> None:
     release_single_instance()
     flags = (0x00000008 | 0x00000200) if IS_WIN else 0  # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
     subprocess.Popen([sys.executable, str(APP_DIR / "app.py"), *sys.argv[1:]],
-                     close_fds=True, creationflags=flags, cwd=str(APP_DIR))
+                     close_fds=True, creationflags=flags, cwd=str(APP_DIR), start_new_session=not IS_WIN)
     os._exit(0)
 
 
@@ -302,7 +404,16 @@ class Controller:
         return f"Active downloads: {n}" if n else "Ready"
 
     def notify(self, msg: str) -> None:
-        if not msg or self.icon is None:
+        if not msg:
+            return
+        if IS_LINUX and shutil.which("notify-send"):  # works on every desktop, unlike the tray backends' own popups
+            try:
+                subprocess.run(["notify-send", "--app-name=Media Catcher", "--icon=media-catcher", "Media Catcher", msg[:250]],
+                               timeout=5)
+                return
+            except (OSError, subprocess.SubprocessError):
+                pass
+        if self.icon is None:
             return
         try:
             self.icon.notify(msg[:250], "Media Catcher")
@@ -335,6 +446,9 @@ class Controller:
 
     def _change_folder(self) -> None:
         mod = self.srv.mod
+        if not folder_picker_available():
+            self.notify("No folder picker found. Install zenity or kdialog, or run: media-catcher --set download_dir=/your/folder")
+            return
         picked = choose_folder(str(mod.DOWNLOAD_DIR))
         if not picked:
             return
@@ -418,7 +532,8 @@ class Controller:
             Item(lambda i: self.status_text(), None, enabled=False),
             Menu.SEPARATOR,
             Item("Open downloads folder", self.open_downloads, default=True),
-            Item("Start with Windows", self.toggle_autostart, checked=lambda i: autostart_enabled(), visible=IS_WIN),
+            Item("Start with Windows" if IS_WIN else "Start when I log in", self.toggle_autostart,
+                 checked=lambda i: autostart_enabled(), visible=IS_WIN or IS_LINUX),
             Item("Update yt-dlp now", self.manual_update),
             Menu.SEPARATOR,
             Item("Settings", Menu(
@@ -443,7 +558,10 @@ class Controller:
             icon.visible = True
             if not load_state().get("welcomed"):  # only once: tells the user where the icon is
                 time.sleep(1.5)
-                self.notify("Media Catcher is running in the background. Its icon is next to the clock (it may be hidden under the ^ arrow).")
+                self.notify("Media Catcher is running in the background. " + (
+                    "Its icon is in the system tray (on GNOME you need the AppIndicator extension; "
+                    "settings also work from a terminal: media-catcher --show-config)." if IS_LINUX else
+                    "Its icon is next to the clock (it may be hidden under the ^ arrow)."))
                 save_state(welcomed=True)
             if self.auto_update:
                 threading.Thread(target=self.auto_update_loop, daemon=True).start()
@@ -451,12 +569,62 @@ class Controller:
         self.icon.run(setup)  # returns when the user clicks "Quit"
 
 
+# ---------------------------------------------------------------- Settings from the command line
+# For desktops without a tray (GNOME without the AppIndicator extension) and for scripts.
+CONFIG_KEYS = {"download_dir": str, "default_quality": str, "notify": bool}
+_TRUE, _FALSE = {"1", "true", "yes", "on"}, {"0", "false", "no", "off"}
+
+
+def parse_config_pairs(pairs) -> dict:
+    """['notify=off', 'default_quality=720'] -> {'notify': False, 'default_quality': '720'}. Raises ValueError."""
+    changes = {}
+    for pair in pairs:
+        key, sep, value = pair.partition("=")
+        key = key.strip()
+        if not sep or key not in CONFIG_KEYS:
+            raise ValueError(f"Unknown setting in {pair!r}. Use KEY=VALUE with KEY one of: {', '.join(CONFIG_KEYS)}")
+        if CONFIG_KEYS[key] is bool:
+            v = value.strip().lower()
+            if v not in _TRUE | _FALSE:
+                raise ValueError(f"{key} needs on or off, not {value!r}")
+            changes[key] = v in _TRUE
+        else:
+            changes[key] = value.strip()
+    return changes
+
+
+def config_cli(pairs, mod=None) -> int:
+    """Shows or changes the saved settings (the same ones as the tray menu) and exits."""
+    try:
+        changes = parse_config_pairs(pairs)
+        if mod is None:
+            import server as mod  # noqa: PLC0415
+        if changes:
+            mod.set_settings(**changes)
+    except ValueError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        return 2
+    for k in CONFIG_KEYS:
+        print(f"{k} = {mod.get_settings().get(k)}")
+    if changes and port_busy():
+        print("Media Catcher is running: quit it and start it again for the change to apply.")
+    return 0
+
+
 # ---------------------------------------------------------------- Entry point
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--no-tray", action="store_true", help="server only (no tray icon)")
     ap.add_argument("--no-update", action="store_true", help="disable automatic updates")
+    ap.add_argument("--auto-update", action="store_true",
+                    help="keep yt-dlp up to date (always on in the Windows installer; the Linux launcher passes it)")
+    ap.add_argument("--set", action="append", default=[], metavar="KEY=VALUE",
+                    help="change a setting and exit, e.g. --set notify=off --set default_quality=720")
+    ap.add_argument("--show-config", action="store_true", help="print the settings and exit")
     args = ap.parse_args(argv)
+
+    if args.set or args.show_config:
+        return config_cli(args.set)
 
     setup_logging()
     if not acquire_single_instance():
@@ -466,9 +634,10 @@ def main(argv=None) -> int:
         message_box(f"Port {PORT} is used by another program, so Media Catcher cannot start.")
         return 1
 
-    # Automatic updates only in the installed build (it has a python folder), not in a dev environment.
+    # Automatic updates only in an installed build (Windows: it has a python folder; Linux: started with --auto-update),
+    # not in a dev environment.
     # Never waited for at startup: it runs in the background and, without internet, fails silently and is retried later.
-    auto_update = (APP_DIR / "python").is_dir() and not args.no_update
+    auto_update = ((APP_DIR / "python").is_dir() or args.auto_update) and not args.no_update
 
     print("starting server...")
     try:
